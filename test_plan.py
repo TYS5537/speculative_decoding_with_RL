@@ -42,7 +42,7 @@ class DraftTest(unittest.TestCase):
         from omegaconf import OmegaConf
         from verl_speco.integration.vllm_runtime import build_vllm_speculative_config_from_drafter
         args = SimpleNamespace(profile="smoke", backend="npu", devices=8, steps=3, save_freq=-1)
-        for size, requested, expected in [(5, None, 5), (7, None, 7), (15, None, 7), (15, 15, 15)]:
+        for size, requested, expected in [(5, None, 5), (7, None, 7), (15, None, 15), (15, 7, 7)]:
             with self.subTest(size=size, verify=requested), tempfile.TemporaryDirectory() as tmp:
                 source = Path(tmp)
                 config = source / "config.json"
@@ -72,6 +72,12 @@ class DraftTest(unittest.TestCase):
                     with patch.dict(os.environ, VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_V1="1"):
                         spec = build_vllm_speculative_config_from_drafter(OmegaConf.to_container(drafter))
                     self.assertEqual((spec["method"], spec["num_speculative_tokens"]), ("dspark", expected))
+
+    def test_native_rollout_follows_block_size(self):
+        config = dict(self.native, block_size=15)
+        self.assertEqual(resolve_draft(config, self.target).verify_tokens, 15)
+        self.assertEqual(resolve_draft(config, self.target, 7).verify_tokens, 7)
+        self.assertEqual(config["block_size"], 15)
 
     def test_incompatible_draft(self):
         for field, value in [("markov_rank", 32), ("draft_vocab_size", 32000), ("sample_from_anchor", False),

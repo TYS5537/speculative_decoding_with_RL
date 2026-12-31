@@ -50,7 +50,9 @@ python run.py --backend npu --devices 8 --mode all --action check \
     --model-path /models/Qwen3-4B --drafter-path /models/my_dspark/checkpoints/4
 ```
 
-训练块长来自 Draft 的 `block_size`。生成时默认验证 `min(7, block_size)` 个 token，可以用 `--verify-tokens` 指定 1 至 `block_size` 的整数。BS5 默认训练 5、验证 5，BS15 默认训练 15、验证 7。BS15 要验证 15 个 token 时加 `--verify-tokens 15`。这里的 BS 指 DSpark 块长，与 GRPO 的 batch size 无关。固定验证长度不会改动 checkpoint 或置信度头。
+在线训练的块长和 Rollout 的投机长度默认都读取 Draft 目录下 `config.json` 的 `block_size`。BS5、BS7、BS15 默认分别验证 5、7、15 个 token。启动日志中的 `block_size` 和 `spec_verify_tokens` 会显示这两个值。这里的 BS 指 DSpark 块长，与 GRPO 的 batch size 无关。
+
+需要单独调整投机长度时，用 `--verify-tokens` 指定 1 至 `block_size` 的整数。例如 BS15 权重配合 `--verify-tokens 7` 时，在线训练仍使用 15，vLLM 每轮最多验证 7 个候选 token。此参数不会修改原始 checkpoint。
 
 支持原生 `Qwen3DSparkModel` 和全词表的 Speculators Qwen3 DSpark 导出。后者须使用 `sample_from_anchor=true`、5 层 Draft、5 个辅助隐藏层、vanilla Markov rank 256。检查会比对权重名称和形状，全词表导出可以省略与 Target 共享的词嵌入和输出头。训练时，程序在各投机组输出目录的 `drafter_mrv2/` 写入独立配置，用符号链接引用原始权重。请保持源目录可读。依据 [vLLM 的 DSpark 转换规则](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/transformers_utils/configs/speculators/algos.py#L157-L218)，Speculators 的 `aux_hidden_state_layer_ids` 是隐藏状态序号，转成解码器层号时每项减 1。原生配置的 `target_layer_ids` 保持不变。
 

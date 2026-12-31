@@ -101,13 +101,16 @@ def recipe(args, mode, paths, folder, draft=None):
                   ppo_gpus_per_node=args.devices, gen_tp=2, train_sp=4 if paper else 1,
                   ray_num_cpus=int(os.getenv("SPECO_RAY_NUM_CPUS", "64")),
                   ray_worker_soft_limit=16 if paper else 8,
-                  spec_verify_tokens=draft.verify_tokens if draft else (getattr(args, "verify_tokens", None) or 7),
+                  spec_verify_tokens=draft.verify_tokens if draft else getattr(args, "verify_tokens", None),
                   gpu_memory_utilization=0.4, rollout_max_model_len=2048)
     for key, path in {**paths, "CKPTS_DIR": folder / "checkpoints"}.items():
         values[key] = json.dumps(path.as_posix(), ensure_ascii=False)
     cfg = dict(Template(w).substitute(values).split("=", 1) for w in words)
     if draft:
         cfg[TRAIN + "dspark_block_size"] = draft.block_size
+    elif values["spec_verify_tokens"] is None:
+        # AR and metadata-free previews have no checkpoint to read.
+        cfg[DRAFT + "rollout.spec_verify_tokens"] = cfg[TRAIN + "dspark_block_size"]
     training = mode in ("online", "adaptive")
     cfg.update({
         "trainer.device": args.backend,
@@ -203,7 +206,7 @@ def main():
     parser.add_argument("--steps", type=int)
     parser.add_argument("--model-path", type=Path, help="Target checkpoint directory")
     parser.add_argument("--drafter-path", type=Path, help="Native or Speculators Qwen3 DSpark checkpoint directory")
-    parser.add_argument("--verify-tokens", type=int, help="Rollout verification budget (default: min(7, block_size))")
+    parser.add_argument("--verify-tokens", type=int, help="Override rollout verification length (default: draft config.json block_size)")
     parser.add_argument("--save-freq", type=int, default=-1, help="Checkpoint interval, disabled by default")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()

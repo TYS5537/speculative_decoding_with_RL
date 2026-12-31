@@ -83,7 +83,7 @@ def resolve_draft(source, target, verify_tokens=None):
     if type(block) is not int or block <= 0:
         raise ValueError(f"Expected positive integer block_size, got {block!r}")
     if verify_tokens is None:
-        verify_tokens = min(7, block)
+        verify_tokens = block
     if type(verify_tokens) is not int or not 1 <= verify_tokens <= block:
         raise ValueError(f"--verify-tokens must be in [1, {block}] for block_size={block}, got {verify_tokens}")
     return Draft(cfg, verify_tokens, nested)
