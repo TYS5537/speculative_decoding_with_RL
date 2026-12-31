@@ -4,7 +4,7 @@
 
 ## 从 GitHub 获取代码和两份完整数据
 
-在已安装 Git LFS 且能读取此私有仓库的训练机上执行以下命令。
+在已安装 Git LFS 的训练机上执行以下命令。
 
 ```bash
 git clone --recurse-submodules https://github.com/TYS5537/speculative_decoding_with_RL.git
@@ -40,6 +40,21 @@ python run.py --mode all
 export MODEL_PATH=/models/Qwen3-4B
 export DRAFTER_PATH=/models/dspark_qwen3_4b_block7
 ```
+
+### 使用自己训练的 DSpark
+
+也可以直接传模型目录，命令行路径优先于环境变量和 `run.py` 中的默认值。Draft 目录应包含 `config.json` 和 `model.safetensors` 或其分片索引。先检查一个已完成的 checkpoint。
+
+```bash
+python run.py --backend npu --devices 8 --mode all --action check \
+    --model-path /models/Qwen3-4B --drafter-path /models/my_dspark/checkpoints/4
+```
+
+训练块长来自 Draft 的 `block_size`。生成时默认验证 `min(7, block_size)` 个 token，可以用 `--verify-tokens` 指定 1 至 `block_size` 的整数。BS5 默认训练 5、验证 5，BS15 默认训练 15、验证 7。BS15 要验证 15 个 token 时加 `--verify-tokens 15`。这里的 BS 指 DSpark 块长，与 GRPO 的 batch size 无关。固定验证长度不会改动 checkpoint 或置信度头。
+
+支持原生 `Qwen3DSparkModel` 和全词表的 Speculators Qwen3 DSpark 导出。后者须使用 `sample_from_anchor=true`、5 层 Draft、5 个辅助隐藏层、vanilla Markov rank 256。检查会比对权重名称和形状，全词表导出可以省略与 Target 共享的词嵌入和输出头。训练时，程序在各投机组输出目录的 `drafter_mrv2/` 写入独立配置，用符号链接引用原始权重。请保持源目录可读。依据 [vLLM 的 DSpark 转换规则](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/transformers_utils/configs/speculators/algos.py#L157-L218)，Speculators 的 `aux_hidden_state_layer_ids` 是隐藏状态序号，转成解码器层号时每项减 1。原生配置的 `target_layer_ids` 保持不变。
+
+### 启动训练
 
 **昇腾 8 卡**。先跑在线组，确认日志后再做对照。以下命令不会改写设备可见性，请在调度器分配的单机环境使用。
 

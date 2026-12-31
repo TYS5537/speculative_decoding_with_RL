@@ -4,14 +4,84 @@ import os
 import runpy
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pyarrow.parquet as pq
 import yaml
 
-from prepare import DATA, ROOT, sha256
-from run import SPECO, VERL, check_inputs, inputs, recipe
+from dspark_checkpoint import check_draft_shapes, resolve_draft, write_runtime_view
+from prepare import ASSETS, DATA, ROOT, sha256
+from run import SPECO, VERL, check_inputs, compose, inputs, recipe
+
+
+class DraftTest(unittest.TestCase):
+    def setUp(self):
+        self.target = json.loads((ASSETS / "Qwen3-4B/config.json").read_text())
+        self.native = json.loads((ASSETS / "dspark_qwen3_4b_block7/config.json").read_text())
+        layer = self.native.copy()
+        self.source = {k: layer.pop(k) for k in ("block_size", "mask_token_id", "markov_rank",
+                       "markov_head_type", "enable_confidence_head", "confidence_head_with_markov")}
+        for key in ("architectures", "target_layer_ids", "num_target_layers"):
+            del layer[key]
+        self.source.update(architectures=["DSparkDraftModel"], speculators_model_type="dspark",
+                           speculators_config={"algorithm": "dspark"}, transformer_layer_config=layer,
+                           sample_from_anchor=True, draft_vocab_size=self.target["vocab_size"],
+                           aux_hidden_state_layer_ids=[1, 9, 17, 25, 33])
+
+    def test_native_layer_ids_unchanged(self):
+        draft = resolve_draft(self.native, self.target)
+        self.assertFalse(draft.from_speculators)
+        self.assertEqual(draft.config["target_layer_ids"], [1, 9, 17, 25, 33])
+        self.assertEqual((draft.block_size, draft.verify_tokens), (7, 7))
+
+    def test_speculators_mrv2(self):
+        from omegaconf import OmegaConf
+        from verl_speco.integration.vllm_runtime import build_vllm_speculative_config_from_drafter
+        args = SimpleNamespace(profile="smoke", backend="npu", devices=8, steps=3, save_freq=-1)
+        for size, requested, expected in [(5, None, 5), (7, None, 7), (15, None, 7), (15, 15, 15)]:
+            with self.subTest(size=size, verify=requested), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp)
+                config = source / "config.json"
+                config.write_text(json.dumps(dict(self.source, block_size=size)))
+                weights = source / "model.safetensors"
+                weights.write_bytes(b"fixture for file linking only")
+                before = sha256(config), sha256(weights)
+                paths = dict(inputs(False), MODEL_PATH=ASSETS / "Qwen3-4B", DRAFTER_PATH=source)
+                draft = check_inputs(paths, False, True, False, requested)
+                self.assertEqual((draft.block_size, draft.verify_tokens), (size, expected))
+                view = source / "view"
+                write_runtime_view(source, view, draft)
+                self.assertTrue(weights.samefile(view / weights.name))
+                cfg = json.loads((view / "config.json").read_text())
+                self.assertNotIn("speculators_config", cfg)
+                self.assertEqual(cfg["architectures"], ["Qwen3DSparkModel"])
+                self.assertEqual(cfg["target_layer_ids"], [0, 8, 16, 24, 32])
+                self.assertEqual(cfg["eagle_aux_hidden_state_layer_ids"], [1, 9, 17, 25, 33])
+                self.assertEqual(cfg["rope_parameters"], self.native["rope_parameters"])
+                self.assertEqual((sha256(config), sha256(weights)), before)
+                paths["DRAFTER_PATH"] = view
+                for mode in ("frozen", "online"):
+                    cfg = compose(recipe(args, mode, paths, source / mode, draft), mode)
+                    drafter = cfg.actor_rollout_ref.rollout.drafter
+                    self.assertEqual(drafter.training.dspark_block_size, size)
+                    self.assertEqual(drafter.rollout.spec_verify_tokens, expected)
+                    with patch.dict(os.environ, VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_V1="1"):
+                        spec = build_vllm_speculative_config_from_drafter(OmegaConf.to_container(drafter))
+                    self.assertEqual((spec["method"], spec["num_speculative_tokens"]), ("dspark", expected))
+
+    def test_incompatible_draft(self):
+        for field, value in [("markov_rank", 32), ("draft_vocab_size", 32000), ("sample_from_anchor", False),
+                             ("aux_hidden_state_layer_ids", [0, 8, 16, 24, 32]), ("block_size", 0)]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                resolve_draft(dict(self.source, **{field: value}), self.target)
+        with self.assertRaisesRegex(ValueError, "block_size=5"):
+            resolve_draft(dict(self.source, block_size=5), self.target, 7)
+        with self.assertRaisesRegex(ValueError, "fc.weight"):
+            check_draft_shapes(self.native, {"fc.weight": (2560, 4096)})
 
 
 class PlanTest(unittest.TestCase):

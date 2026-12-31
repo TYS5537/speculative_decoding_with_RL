@@ -84,6 +84,7 @@ def summarize(root, warmup=0):
     if not folders:
         raise ValueError(f"{root} 中未找到 ar、frozen、online 或 adaptive 目录")
     reference = None
+    spec_reference = None
     results = {}
     for folder in folders:
         try:
@@ -95,6 +96,12 @@ def summarize(root, warmup=0):
         for field in ("steps", "devices", "backend", "profile", "comparison_key"):
             if meta[field] != reference[field]:
                 raise ValueError(f"{folder.name} 与 {reference['mode']} 的 {field} 不一致，无法配对")
+        if folder.name != "ar":
+            if spec_reference is None:
+                spec_reference = meta
+            for field in ("dspark_block_size", "spec_verify_tokens"):
+                if meta.get(field) != spec_reference.get(field):
+                    raise ValueError(f"{folder.name} 与 {spec_reference['mode']} 的 {field} 不一致，无法配对")
         results[folder.name] = means
 
     count = reference["steps"] - warmup

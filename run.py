@@ -10,7 +10,9 @@ import shlex
 from string import Template
 import subprocess
 import sys
+import tempfile
 
+from dspark_checkpoint import check_draft_shapes, resolve_draft, write_runtime_view
 from prepare import ROOT, ASSETS, DATA, REPOS, sha256
 from report import summarize
 
@@ -37,7 +39,7 @@ def inputs(paper):
     }
 
 
-def check_inputs(paths, paper, need_draft, execute):
+def check_inputs(paths, paper, need_draft, execute, verify_tokens=None):
     import pyarrow.parquet as pq
     for name in ("TRAIN_FILE", "TEST_FILE"):
         parquet = pq.ParquetFile(paths[name])
@@ -46,6 +48,7 @@ def check_inputs(paths, paper, need_draft, execute):
         if parquet.metadata.num_rows < minimum or not needed.issubset(parquet.schema_arrow.names):
             raise ValueError(f"Invalid {name}: {paths[name]}")
     configs = []
+    draft_shapes = {}
     for name in (["MODEL_PATH", "DRAFTER_PATH"] if need_draft else ["MODEL_PATH"]):
         path = paths[name]
         if not execute and not (path / "config.json").exists():
@@ -64,21 +67,27 @@ def check_inputs(paths, paper, need_draft, execute):
                 with safe_open(str(path / shard), framework="pt", device="cpu") as handle:
                     if not handle.keys():
                         raise ValueError(f"Empty checkpoint: {shard}")
+                    if name == "DRAFTER_PATH":
+                        for key in handle.keys():
+                            draft_shapes[key] = tuple(handle.get_slice(key).get_shape())
     target = configs[0]
     if ("Qwen3ForCausalLM" not in target["architectures"]
             or target["hidden_size"] != (4096 if paper else 2560)):
         raise ValueError("Expected Qwen3-8B for paper8b or Qwen3-4B for smoke")
     if need_draft:
-        draft = configs[1]
-        if ("Qwen3DSparkModel" not in draft["architectures"] or not draft.get("sample_from_anchor", True)
-                or draft["block_size"] != 7 or draft["num_hidden_layers"] != 5
-                or draft.get("markov_rank") != 256 or len(draft["target_layer_ids"]) != 5
-                or not all(0 <= i < target["num_hidden_layers"] for i in draft["target_layer_ids"])
-                or any(draft[k] != target[k] for k in ("hidden_size", "vocab_size"))):
-            raise ValueError("Expected matching native MRV2 Qwen3DSparkModel block7 checkpoint")
+        try:
+            draft = resolve_draft(configs[1], target, verify_tokens)
+            if execute:
+                check_draft_shapes(draft.config, draft_shapes)
+        except ValueError as error:
+            raise ValueError(f"DRAFTER_PATH={paths['DRAFTER_PATH']}: {error}") from error
+        print(f"DSpark format={'speculators' if draft.from_speculators else 'native'} "
+              f"block_size={draft.block_size} spec_verify_tokens={draft.verify_tokens} "
+              f"target_layer_ids={draft.config['target_layer_ids']}")
+        return draft
 
 
-def recipe(args, mode, paths, folder):
+def recipe(args, mode, paths, folder, draft=None):
     paper = args.profile == "paper8b"
     script = ("run_qwen3-8b_drafter_dspark_vllm_npu.sh" if paper
               else "run_qwen3-4b_drafter_dspark_vllm.sh")
@@ -91,11 +100,14 @@ def recipe(args, mode, paths, folder):
     values = dict(project_name="speco_repro", exp_name=f"{args.profile}_{mode}",
                   ppo_gpus_per_node=args.devices, gen_tp=2, train_sp=4 if paper else 1,
                   ray_num_cpus=int(os.getenv("SPECO_RAY_NUM_CPUS", "64")),
-                  ray_worker_soft_limit=16 if paper else 8, spec_verify_tokens=7,
+                  ray_worker_soft_limit=16 if paper else 8,
+                  spec_verify_tokens=draft.verify_tokens if draft else (getattr(args, "verify_tokens", None) or 7),
                   gpu_memory_utilization=0.4, rollout_max_model_len=2048)
     for key, path in {**paths, "CKPTS_DIR": folder / "checkpoints"}.items():
         values[key] = json.dumps(path.as_posix(), ensure_ascii=False)
     cfg = dict(Template(w).substitute(values).split("=", 1) for w in words)
+    if draft:
+        cfg[TRAIN + "dspark_block_size"] = draft.block_size
     training = mode in ("online", "adaptive")
     cfg.update({
         "trainer.device": args.backend,
@@ -189,6 +201,9 @@ def main():
     parser.add_argument("--mode", choices=["ar", "frozen", "online", "adaptive", "all"], default="online")
     parser.add_argument("--devices", type=int)
     parser.add_argument("--steps", type=int)
+    parser.add_argument("--model-path", type=Path, help="Target checkpoint directory")
+    parser.add_argument("--drafter-path", type=Path, help="Native or Speculators Qwen3 DSpark checkpoint directory")
+    parser.add_argument("--verify-tokens", type=int, help="Rollout verification budget (default: min(7, block_size))")
     parser.add_argument("--save-freq", type=int, default=-1, help="Checkpoint interval, disabled by default")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -199,6 +214,8 @@ def main():
         args.steps = 200 if paper else 3
     if args.save_freq != -1 and args.save_freq < 1:
         parser.error("--save-freq must be -1 or a positive number")
+    if args.verify_tokens is not None and args.verify_tokens < 1:
+        parser.error("--verify-tokens must be positive")
     if paper and (args.backend != "npu" or args.devices != 16):
         parser.error("paper8b uses the 16-NPU reference setup")
     if not paper and (args.devices not in (2, 4, 8) or args.mode == "adaptive"):
@@ -210,23 +227,42 @@ def main():
     modes = (["ar", "frozen", "online"] + (["adaptive"] if paper else [])) if args.mode == "all" else [args.mode]
     root = (args.out or ROOT / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
     paths = inputs(paper)
+    if args.model_path:
+        paths["MODEL_PATH"] = args.model_path.expanduser().resolve()
+    if args.drafter_path:
+        paths["DRAFTER_PATH"] = args.drafter_path.expanduser().resolve()
     os.environ.update(VLLM_USE_V1="1", VLLM_USE_V2_MODEL_RUNNER="1",
                       VERL_SPECO_STRICT_VERL="1", PYTHONUNBUFFERED="1")
     os.environ["PYTHONPATH"] = os.pathsep.join([str(SPECO), str(VERL), os.getenv("PYTHONPATH", "")])
+    draft = check_inputs(paths, paper, args.mode != "ar", args.action != "plan", args.verify_tokens)
     versions = runtime(args) if args.action != "plan" else {}
-    check_inputs(paths, paper, args.mode != "ar", args.action != "plan")
     plans = {}
     for mode in modes:
         folder = root / mode
-        overrides = recipe(args, mode, paths, folder)
+        mode_paths = paths.copy()
+        if mode != "ar" and draft and draft.from_speculators and args.action == "train":
+            mode_paths["DRAFTER_PATH"] = folder / "drafter_mrv2"
+        overrides = recipe(args, mode, mode_paths, folder, draft)
         cfg = compose(overrides, mode)
         plans[mode] = (overrides, cfg)
         if args.action == "train" and folder.exists():
             raise SystemExit(f"Refusing to overwrite {folder}. Choose another --out.")
+    from omegaconf import OmegaConf
     if args.action != "train":
+        if args.action == "check" and draft:
+            from verl_speco.integration.vllm_runtime import build_vllm_speculative_config_from_drafter
+            with tempfile.TemporaryDirectory() as tmp:
+                model = paths["DRAFTER_PATH"]
+                if draft.from_speculators:
+                    model = Path(tmp) / "drafter_mrv2"
+                    write_runtime_view(paths["DRAFTER_PATH"], model, draft)
+                for mode, (_, cfg) in plans.items():
+                    if mode != "ar":
+                        drafter = OmegaConf.to_container(cfg.actor_rollout_ref.rollout.drafter)
+                        drafter["model_path"] = str(model)
+                        build_vllm_speculative_config_from_drafter(drafter)
         print("Configuration checks passed. No training started.")
         return
-    from omegaconf import OmegaConf
     fingerprint = {"repos": REPOS, "paths": {k: str(v) for k, v in paths.items()}, "versions": versions,
                    "save_freq": args.save_freq,
                    "files": {k: sha256(v / "config.json" if v.is_dir() else v) for k,v in paths.items()
@@ -235,8 +271,12 @@ def main():
     for mode, (overrides, cfg) in plans.items():
         folder = root / mode
         folder.mkdir(parents=True)
+        if mode != "ar" and draft.from_speculators:
+            write_runtime_view(paths["DRAFTER_PATH"], folder / "drafter_mrv2", draft)
         meta = dict(mode=mode, steps=args.steps, devices=args.devices, backend=args.backend,
                     profile=args.profile, comparison_key=key, **fingerprint)
+        if mode != "ar":
+            meta.update(dspark_block_size=draft.block_size, spec_verify_tokens=draft.verify_tokens)
         (folder / "run.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         OmegaConf.save(cfg, folder / "config.yaml")
         env = dict(os.environ, VERL_FILE_LOGGER_PATH=str(folder / "metrics.jsonl"),

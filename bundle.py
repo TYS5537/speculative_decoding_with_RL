@@ -23,7 +23,7 @@ def main():
         def add(path):
             z.write(path, "speco-repro/" + path.relative_to(ROOT).as_posix())
 
-        for f in ["README.md", "prepare.py", "run.py", "report.py", "cpu_smoke.py",
+        for f in ["README.md", "prepare.py", "run.py", "dspark_checkpoint.py", "report.py", "cpu_smoke.py",
                   "test_report.py", "test_plan.py"]:
             add(ROOT / f)
         for f in ["README.md", "LICENSE", "smoke.json", "aime-2024.smoke.parquet", "dapo-math-17k.smoke.parquet"]:

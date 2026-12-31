@@ -68,6 +68,16 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "publications"):
             report.summarize(self.root)
 
+    def test_different_verify_budgets(self):
+        self.write_run("ar")
+        for mode, verify in [("frozen", 7), ("online", 15)]:
+            path = self.write_run(mode) / "run.json"
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            meta.update(dspark_block_size=15, spec_verify_tokens=verify)
+            path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "spec_verify_tokens"):
+            report.summarize(self.root)
+
     def test_no_partial_output_on_mismatch(self):
         self.write_run("ar")
         self.write_run("online", key="different")
