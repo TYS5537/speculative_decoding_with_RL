@@ -1,13 +1,14 @@
 """Run the 8-NPU GRPO and DSpark comparison. Use --action plan to preview without training."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import importlib.metadata as metadata
 import json
 import os
 from pathlib import Path
-from pkgutil import resolve_name
 import shlex
+import shutil
 from string import Template
 import subprocess
 import sys
@@ -22,10 +23,40 @@ VERL = ROOT / "verl"
 EXAMPLES = SPECO / "examples/dspark_mrv2"
 DRAFT = "actor_rollout_ref.rollout.drafter."
 TRAIN = DRAFT + "training."
-NPU_VLLM_SETUP_HOOK = (
-    "verl_speco.integration.verl_npu_vllm_compat.install_verl_npu_vllm_worker_process_compat"
-)
 sys.path[:0] = [str(SPECO), str(VERL)]
+
+
+@contextmanager
+def npu_ar_runtime(enabled):
+    """Make the legacy MoE export optional without touching Ray worker startup."""
+    if not enabled:
+        yield
+        return
+    # Ray sets ASCEND_RT_VISIBLE_DEVICES at actor creation, after worker setup
+    # hooks. Even importing torch_npu in a setup hook can pin every actor to 0.
+    # Change just the optional lookup in a job-local copy of pinned verl.
+    with tempfile.TemporaryDirectory(prefix="speco-ar-") as tmp:
+        package = Path(tmp) / "verl"
+        shutil.copytree(VERL / "verl", package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        patch = package / "utils/vllm/npu_vllm_patch.py"
+        source = patch.read_text(encoding="utf-8")
+        old = "    from vllm.model_executor.layers.fused_moe import FusedMoE\n"
+        new = ('    from importlib import import_module\n'
+               '    FusedMoE = getattr(import_module("vllm.model_executor.layers.fused_moe"), "FusedMoE", None)\n')
+        if source.count(old) != 1 or "_patch_legacy_fused_moe_weight_loader(FusedMoE)" not in source:
+            raise RuntimeError("Unexpected verl NPU patch. Check the pinned verl submodule revision.")
+        patch.write_text(source.replace(old, new), encoding="utf-8")
+        previous = os.environ.get("PYTHONPATH")
+        os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, previous]))
+        sys.path.insert(0, tmp)
+        try:
+            yield
+        finally:
+            sys.path.remove(tmp)
+            if previous is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = previous
 
 
 def path_env(name, default):
@@ -146,10 +177,6 @@ def recipe(args, mode, paths, folder, draft=None):
     })
     # The documented Ascend MRV2 runtime supports fixed verification.
     cfg.pop("+" + DRAFT + "vllm.speculative_config_overrides.enable_adaptive_verification", None)
-    if args.backend == "npu" and mode == "ar":
-        # Native AR bypasses SpecoTaskRunner. Install its import guard in each
-        # Ray worker before verl's NPU patch imports the removed FusedMoE symbol.
-        cfg["++ray_kwargs.ray_init.runtime_env.worker_process_setup_hook"] = NPU_VLLM_SETUP_HOOK
     if not paper:
         cfg[TRAIN + "hidden_state_window_min_rows"] = 32
         cfg["data.filter_overlong_prompts"] = args.profile != "full4b"
@@ -203,8 +230,7 @@ def compose(overrides, mode):
 
 
 def check_npu_rollout_import():
-    """Exercise the same guard and replica lookup as the NPU Ray workers."""
-    resolve_name(NPU_VLLM_SETUP_HOOK)()
+    """Check the replica lookup using the same verl copy as the AR job."""
     from verl.workers.rollout.replica import get_rollout_replica_class
     replica = get_rollout_replica_class("vllm")
     print(f"NPU rollout import OK: {replica.__module__}.{replica.__name__}")
@@ -238,8 +264,8 @@ def runtime(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--action", choices=["plan", "check", "train"], default="train",
-                        help="Default: train. Use plan or check to avoid launching training.")
+    parser.add_argument("--action", choices=["plan", "check", "check-binding", "train"], default="train",
+                        help="Default: train. Use check-binding to probe Ray NPU placement without model weights.")
     parser.add_argument("--backend", choices=["npu", "cuda"], default="npu", help="Default: npu")
     parser.add_argument("--profile", choices=["full4b", "smoke", "paper8b"], default="full4b",
                         help="Default: full4b (one epoch over distinct DAPO prompts)")
@@ -265,6 +291,22 @@ def main():
         parser.error("paper8b uses the 16-NPU reference setup")
     if not paper and (args.devices not in (2, 4, 8) or args.mode == "adaptive"):
         parser.error("4B supports 2/4/8 devices and ar/frozen/online")
+    os.environ.update(VLLM_USE_V1="1", VLLM_USE_V2_MODEL_RUNNER="1",
+                      VERL_SPECO_STRICT_VERL="1", PYTHONUNBUFFERED="1")
+    paths = [str(SPECO), str(VERL), str(ROOT), os.getenv("PYTHONPATH")]
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
+    if args.action == "check-binding":
+        if args.backend != "npu" or not sys.platform.startswith("linux"):
+            parser.error("check-binding requires a Linux Ascend host")
+        from check_binding import check_binding
+        with npu_ar_runtime(True):
+            check_binding(args.devices)
+        return
+    with npu_ar_runtime(args.backend == "npu" and args.action == "check"):
+        execute(args, parser, paper)
+
+
+def execute(args, parser, paper):
     full4b = args.profile == "full4b"
     paths = inputs(paper, full4b=full4b)
     if full4b:
@@ -291,9 +333,6 @@ def main():
         paths["MODEL_PATH"] = args.model_path.expanduser().resolve()
     if args.drafter_path:
         paths["DRAFTER_PATH"] = args.drafter_path.expanduser().resolve()
-    os.environ.update(VLLM_USE_V1="1", VLLM_USE_V2_MODEL_RUNNER="1",
-                      VERL_SPECO_STRICT_VERL="1", PYTHONUNBUFFERED="1")
-    os.environ["PYTHONPATH"] = os.pathsep.join([str(SPECO), str(VERL), os.getenv("PYTHONPATH", "")])
     draft = check_inputs(paths, paper, args.mode != "ar", args.action != "plan", args.verify_tokens)
     versions = runtime(args) if args.action != "plan" else {}
     plans = {}
@@ -337,10 +376,11 @@ def main():
             meta.update(dspark_block_size=draft.block_size, spec_verify_tokens=draft.verify_tokens)
         (folder / "run.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         OmegaConf.save(cfg, folder / "config.yaml")
-        env = dict(os.environ, VERL_FILE_LOGGER_PATH=str(folder / "metrics.jsonl"),
-                   SPECO_CI_RESULT_PATH=str(folder / "result.json"))
-        print("Starting", folder, flush=True)
-        subprocess.run([sys.executable, "-m", "verl_speco.main", *overrides], cwd=ROOT, env=env, check=True)
+        with npu_ar_runtime(args.backend == "npu" and mode == "ar"):
+            env = dict(os.environ, VERL_FILE_LOGGER_PATH=str(folder / "metrics.jsonl"),
+                       SPECO_CI_RESULT_PATH=str(folder / "result.json"))
+            print("Starting", folder, flush=True)
+            subprocess.run([sys.executable, "-m", "verl_speco.main", *overrides], cwd=ROOT, env=env, check=True)
         print(summarize(folder))
     if len(modes) > 1:
         print(summarize(root))

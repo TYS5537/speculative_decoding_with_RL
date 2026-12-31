@@ -1,5 +1,6 @@
 """Offline validation. No Ray cluster or accelerator runtime needed."""
-from importlib import import_module
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 import runpy
@@ -15,6 +16,7 @@ import pyarrow.parquet as pq
 import yaml
 
 import run
+from check_binding import check_binding, validate_bindings
 from dspark_checkpoint import check_draft_shapes, resolve_draft, write_runtime_view
 from prepare import ASSETS, DATA, EPOCH_FILE, ROOT, TRAIN_BATCH_4B, sha256
 from run import SPECO, VERL, check_inputs, compose, inputs, recipe
@@ -94,39 +96,72 @@ class DraftTest(unittest.TestCase):
 
 class PlanTest(unittest.TestCase):
     def test_npu_rollout_without_legacy_fused_moe(self):
-        from verl.utils import device
-        from verl_speco.integration import verl_npu_vllm_compat as compat
-
-        # Use the real verl NPU patch and SpeCo guard with the modular vLLM
-        # exports. Stub the accelerator, unrelated LoRA imports and HTTP server.
+        relative = "verl/utils/vllm/npu_vllm_patch.py"
+        original = sha256(VERL / relative)
+        pythonpath = os.getenv("PYTHONPATH")
         moe = SimpleNamespace(FusedMoEFactory=object())
         rotary = type("ApplyRotaryEmb", (), {})
-        replica = Mock(return_value=type("vLLMReplica", (), {}))
         modules = {
-            "torch_npu": SimpleNamespace(),
+            "verl.utils.device": SimpleNamespace(is_torch_npu_available=lambda check_device: True),
             "vllm.model_executor.layers.fused_moe": moe,
-            "vllm.model_executor.layers.fused_moe.layer": moe,
             "vllm.model_executor.layers.rotary_embedding.common": SimpleNamespace(ApplyRotaryEmb=rotary),
-            "verl.utils.vllm.utils": SimpleNamespace(
-                TensorLoRARequest=None, VLLMHijack=None, is_version_ge=None, resolve_weight_name=None),
-            "verl.workers.rollout.replica": SimpleNamespace(get_rollout_replica_class=replica),
         }
-        with (
-            patch.object(device, "is_torch_npu_available", return_value=True),
-            patch.object(compat, "_IMPORT_COMPAT_APPLIED", False),
-            patch.dict(sys.modules, modules),
-        ):
-            sys.modules.pop("verl.utils.vllm", None)
-            sys.modules.pop("verl.utils.vllm.npu_vllm_patch", None)
-            # A failed package import can leave the child module cached. Start
-            # the guarded check in the same clean state as a new Ray worker.
-            with patch.dict(sys.modules), self.assertRaisesRegex(ImportError, "FusedMoE"):
-                import_module("verl.utils.vllm")
-            run.check_npu_rollout_import()
-            replica.assert_called_once_with("vllm")
-            self.assertIn("verl.utils.vllm", sys.modules)
+        with run.npu_ar_runtime(True), patch.dict(sys.modules, modules):
+            temp = Path(sys.path[0])
+            self.assertEqual(str(temp), os.environ["PYTHONPATH"].split(os.pathsep)[0])
+            with self.assertRaisesRegex(ImportError, "FusedMoE"):
+                runpy.run_path(str(VERL / relative))["apply_npu_vllm_patches"]()
+            apply = runpy.run_path(str(temp / relative))["apply_npu_vllm_patches"]
+            apply()
             self.assertFalse(hasattr(moe, "FusedMoE"))
             self.assertIsNone(rotary().apply_rotary_emb_flash_attn)
+            moe.FusedMoE = type("Legacy", (), {"weight_loader": lambda self: None})
+            apply()
+            self.assertTrue(moe.FusedMoE.weight_loader._verl_npu_weight_loader_patched)
+        self.assertEqual(sha256(VERL / relative), original)
+        self.assertFalse(temp.exists())
+        self.assertEqual(os.getenv("PYTHONPATH"), pythonpath)
+
+    def test_npu_binding_probe(self):
+        rows = [dict(ids=[str(i)], visible=str(i), preimport=False, count=1, logic=i, acl_ret=0)
+                for i in range(8)]
+        with redirect_stdout(StringIO()):
+            validate_bindings(rows, 8)
+            with self.assertRaisesRegex(RuntimeError, "logical ID"):
+                validate_bindings([dict(row, preimport=True, logic=0) for row in rows], 8)
+            with self.assertRaisesRegex(RuntimeError, "Multiple Ray actors"):
+                validate_bindings([rows[0]] * 8, 8)
+            with self.assertRaisesRegex(RuntimeError, "Cannot verify ACL"):
+                validate_bindings([dict(rows[0], logic=None, acl_ret=None)], 1)
+
+    def test_bad_acl_mapping_stops_before_tensor_allocation(self):
+        ray = Mock()
+        ray.is_initialized.return_value = False
+        ray.cluster_resources.return_value = {"NPU": 8}
+        ray.get.return_value = [dict(ids=[str(i)], visible=str(i), preimport=True,
+                                     count=1, logic=0, acl_ret=0) for i in range(8)]
+        with (
+            patch.dict(sys.modules, ray=ray), patch.dict(os.environ, PYTHONPATH=str(ROOT)),
+            redirect_stdout(StringIO()), self.assertRaisesRegex(RuntimeError, "logical ID"),
+        ):
+            check_binding(8)
+        self.assertNotIn("worker_process_setup_hook", ray.init.call_args.kwargs["runtime_env"])
+        actor = ray.remote.return_value.return_value.remote.return_value
+        actor.test_tensor.remote.assert_not_called()
+        ray.shutdown.assert_called_once_with()
+
+    def test_check_binding_without_weights_or_data(self):
+        with (
+            patch.object(sys, "argv", ["run.py", "--action", "check-binding"]),
+            patch.object(sys, "platform", "linux"), patch.dict(os.environ),
+            patch("check_binding.check_binding") as probe, patch.object(run, "inputs") as inputs,
+            patch.object(run, "runtime") as runtime, patch.object(run, "subprocess") as process,
+        ):
+            run.main()
+            probe.assert_called_once_with(8)
+            inputs.assert_not_called()
+            runtime.assert_not_called()
+            process.run.assert_not_called()
 
     def test_default_training_comparison(self):
         temp = tempfile.TemporaryDirectory()
@@ -146,6 +181,8 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(process.run.call_count, 3)
             for mode, call in zip(("ar", "frozen", "online"), process.run.call_args_list):
                 folder = output / mode
+                first_path = Path(call.kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0])
+                self.assertEqual(first_path.name.startswith("speco-ar-"), mode == "ar")
                 self.assertEqual(Path(call.kwargs["env"]["VERL_FILE_LOGGER_PATH"]), folder / "metrics.jsonl")
                 meta = json.loads((folder / "run.json").read_text(encoding="utf-8"))
                 self.assertEqual((meta["profile"], meta["backend"], meta["devices"], meta["steps"]),
@@ -209,8 +246,8 @@ class PlanTest(unittest.TestCase):
                     self.assertEqual(cfg["trainer"]["n_gpus_per_node"], devices)
                     self.assertEqual(cfg["trainer"]["logger"], ["console", "file"])
                     env = cfg["ray_kwargs"]["ray_init"]["runtime_env"]
-                    expected_hook = run.NPU_VLLM_SETUP_HOOK if backend == "npu" and mode == "ar" else None
-                    self.assertEqual(env.get("worker_process_setup_hook"), expected_hook)
+                    self.assertNotIn("worker_process_setup_hook", env)
+                    self.assertNotIn("__RAY_WORKER_PROCESS_SETUP_HOOK_ENV_VAR", env["env_vars"])
                     self.assertEqual(rollout["n"], 5 if paper else 2)
                     self.assertEqual(draft["enable"], mode != "ar")
                     self.assertEqual(draft["enable_drafter_training"], mode in ("online", "adaptive"))

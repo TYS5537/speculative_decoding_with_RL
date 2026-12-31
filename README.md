@@ -96,16 +96,22 @@ python report.py runs/compare_4b --warmup 4
 
 `--action plan` 只读数据、模型配置和 Hydra 配置。`--action check` 还检查 Linux、可用设备数、运行时导入、verl API 及 safetensors 分片头。NPU 环境下还会在当前进程导入 vLLM rollout 副本类。它不会初始化训练集群或验证显存够用。只有 `--action train` 执行官方训练入口。默认关闭 checkpoint 写入，若需要保留权重，启动时加 `--save-freq 20` 等正数，注意额外磁盘需求和计时影响。
 
-### 昇腾 AR 启动时提示 cannot import name 'FusedMoE'
+### 昇腾多卡绑卡检查与 FusedMoE 兼容
 
-固定版 verl 0.9.0 的 NPU 补丁会导入旧版 `FusedMoE`，vLLM 0.30.0 已移除该符号。AR 组使用原生 verl 训练器，启动器通过 Ray 的 `worker_process_setup_hook` 复用 SpeCo 的导入兼容处理，保持投机解码关闭。`frozen` 和 `online` 沿用 SpeCo 自带的处理。
+在已分配的单机上运行 `python run.py --action check-binding`。它新建临时本地 Ray 实例，每张卡申请一个独立 actor，无需权重和数据。每个 actor 只看到一张卡，因此都使用进程内的 `npu:0`。判断是否挤卡要看每一行的 Ray 分配值 `ids[0]`、可见卡号 `visible` 和 ACL 查询得到的 `logic` 是否相同，以及各行卡号是否互不重复。仅看 `count=1` 无法排除挤卡。
 
-更新代码后，先检查导入。看到 `NPU rollout import OK` 且检查通过后，再用新目录重试，以保留上次失败的日志。
+所有映射通过后才在各卡执行小张量测试。若 ACL 缺少映射查询接口，检查会报告无法验证。此命令检查 Ray 单卡隔离，验证训练与推理协同还需短跑。请保留调度器分配的可见卡列表，避免手动添加全局 `RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES`。
+
+旧版 AR 的全局 `worker_process_setup_hook` 可能在 Ray 分卡前导入 `torch_npu`，导致多个进程的 ACL 逻辑卡都为 0。新版已移除这个全局钩子。NPU 的 AR 训练和导入检查会创建临时的 verl 0.9.0 源码副本，将旧版 `FusedMoE` 读取改为可选，保留旋转位置编码补丁。退出后清理副本，原始子模块保持不变。投机训练组沿用 SpeCo 自带的兼容处理。
+
+先确认输出包含 `Ray NPU binding and tensor checks passed: 8/8` 和 `NPU rollout import OK`。再用新目录跑 1 步 AR，确认实际卡占用正常后启动完整对照。
 
 ```bash
+python run.py --action check-binding
 python run.py --mode ar --action check
-python run.py --out runs/compare_4b_retry
-python report.py runs/compare_4b_retry --warmup 4
+python run.py --mode ar --steps 1 --out runs/ar_binding_test
+python run.py --out runs/compare_4b_binding
+python report.py runs/compare_4b_binding --warmup 4
 ```
 
 ### 对照报告
