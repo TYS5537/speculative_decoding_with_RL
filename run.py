@@ -1,4 +1,4 @@
-"""Synchronous GRPO + DSpark. Default action composes configs without starting Ray."""
+"""Run the 8-NPU GRPO and DSpark comparison. Use --action plan to preview without training."""
 import argparse
 from datetime import datetime
 import hashlib
@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from dspark_checkpoint import check_draft_shapes, resolve_draft, write_runtime_view
-from prepare import ROOT, ASSETS, DATA, REPOS, sha256
+from prepare import ROOT, ASSETS, DATA, EPOCH_FILE, REPOS, TRAIN_BATCH_4B, sha256
 from report import summarize
 
 SPECO = ROOT / "verl-SpeCo"
@@ -28,15 +28,29 @@ def path_env(name, default):
     return Path(os.getenv(name, default)).expanduser().resolve()
 
 
-def inputs(paper):
+def inputs(paper, *, full4b=False):
     size = "8" if paper else "4"
     suffix = ".parquet" if paper else ".smoke.parquet"
     return {
         "MODEL_PATH": path_env("MODEL_PATH", ASSETS / f"Qwen3-{size}B"),
         "DRAFTER_PATH": path_env("DRAFTER_PATH", ASSETS / f"dspark_qwen3_{size}b_block7"),
-        "TRAIN_FILE": path_env("TRAIN_FILE", DATA / ("dapo-math-17k" + suffix)),
+        "TRAIN_FILE": path_env("TRAIN_FILE", EPOCH_FILE if full4b else DATA / ("dapo-math-17k" + suffix)),
         "TEST_FILE": path_env("TEST_FILE", DATA / ("aime-2024" + suffix)),
     }
+
+
+def epoch_steps(path):
+    import pyarrow.parquet as pq
+    parquet = pq.ParquetFile(path)
+    rows = parquet.metadata.num_rows
+    steps, remainder = divmod(rows, TRAIN_BATCH_4B)
+    if not steps or remainder:
+        raise ValueError(f"full4b needs a positive multiple of {TRAIN_BATCH_4B} rows because verl drops "
+                         f"partial batches. Got {rows} rows in {path}. Use the prepared epoch file.")
+    info = json.loads((parquet.schema_arrow.metadata or {}).get(b"dapo_epoch", b"{}"))
+    print(f"full4b: rows={rows} batch={TRAIN_BATCH_4B} steps_per_epoch={steps} "
+          f"unique={info.get('distinct_prompts', 'unknown')} padding={info.get('padding', 'unknown')}")
+    return steps
 
 
 def check_inputs(paths, paper, need_draft, execute, verify_tokens=None):
@@ -73,7 +87,7 @@ def check_inputs(paths, paper, need_draft, execute, verify_tokens=None):
     target = configs[0]
     if ("Qwen3ForCausalLM" not in target["architectures"]
             or target["hidden_size"] != (4096 if paper else 2560)):
-        raise ValueError("Expected Qwen3-8B for paper8b or Qwen3-4B for smoke")
+        raise ValueError("Expected Qwen3-8B for paper8b or Qwen3-4B for full4b/smoke")
     if need_draft:
         try:
             draft = resolve_draft(configs[1], target, verify_tokens)
@@ -130,8 +144,16 @@ def recipe(args, mode, paths, folder, draft=None):
     cfg.pop("+" + DRAFT + "vllm.speculative_config_overrides.enable_adaptive_verification", None)
     if not paper:
         cfg[TRAIN + "hidden_state_window_min_rows"] = 32
-        cfg["data.filter_overlong_prompts"] = True
+        cfg["data.filter_overlong_prompts"] = args.profile != "full4b"
         cfg["data.filter_overlong_prompts_workers"] = 1
+        if args.profile == "full4b":
+            # Full DAPO reaches 1548 tokens with the Qwen3-4B chat template.
+            # Keep truncation=error so a different tokenizer cannot silently drop rows.
+            cfg["trainer.total_epochs"] = 1
+            cfg["data.train_batch_size"] = TRAIN_BATCH_4B
+            cfg["data.max_prompt_length"] = 2048
+            cfg["actor_rollout_ref.rollout.max_model_len"] = 3072
+            cfg["actor_rollout_ref.rollout.max_num_batched_tokens"] = 3072
         if args.backend == "npu":
             cfg["+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode"] = 0
     else:
@@ -198,23 +220,25 @@ def runtime(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--action", choices=["plan", "check", "train"], default="plan")
-    parser.add_argument("--backend", choices=["npu", "cuda"], default="npu")
-    parser.add_argument("--profile", choices=["smoke", "paper8b"], default="smoke")
-    parser.add_argument("--mode", choices=["ar", "frozen", "online", "adaptive", "all"], default="online")
-    parser.add_argument("--devices", type=int)
-    parser.add_argument("--steps", type=int)
+    parser.add_argument("--action", choices=["plan", "check", "train"], default="train",
+                        help="Default: train. Use plan or check to avoid launching training.")
+    parser.add_argument("--backend", choices=["npu", "cuda"], default="npu", help="Default: npu")
+    parser.add_argument("--profile", choices=["full4b", "smoke", "paper8b"], default="full4b",
+                        help="Default: full4b (one epoch over distinct DAPO prompts)")
+    parser.add_argument("--mode", choices=["ar", "frozen", "online", "adaptive", "all"], default="all",
+                        help="Default: all modes in sequence")
+    parser.add_argument("--devices", type=int, help="Default: 8 NPUs or 2 GPUs for 4B, 16 NPUs for paper8b")
+    parser.add_argument("--steps", type=int, help="RL steps per mode. Default: one epoch for full4b, "
+                        "24 for smoke, 200 for paper8b")
     parser.add_argument("--model-path", type=Path, help="Target checkpoint directory")
     parser.add_argument("--drafter-path", type=Path, help="Native or Speculators Qwen3 DSpark checkpoint directory")
     parser.add_argument("--verify-tokens", type=int, help="Override rollout verification length (default: draft config.json block_size)")
     parser.add_argument("--save-freq", type=int, default=-1, help="Checkpoint interval, disabled by default")
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--out", type=Path, help="4B output directory (default: runs/compare_4b)")
     args = parser.parse_args()
     paper = args.profile == "paper8b"
     if args.devices is None:
         args.devices = 16 if paper else (8 if args.backend == "npu" else 2)
-    if args.steps is None:
-        args.steps = 200 if paper else 3
     if args.save_freq != -1 and args.save_freq < 1:
         parser.error("--save-freq must be -1 or a positive number")
     if args.verify_tokens is not None and args.verify_tokens < 1:
@@ -222,14 +246,29 @@ def main():
     if paper and (args.backend != "npu" or args.devices != 16):
         parser.error("paper8b uses the 16-NPU reference setup")
     if not paper and (args.devices not in (2, 4, 8) or args.mode == "adaptive"):
-        parser.error("smoke supports 2/4/8 devices and ar/frozen/online")
-    if not 1 <= args.steps <= (200 if paper else 48):
-        parser.error("Supported step range is 1-48 (smoke) or 1-200 (paper8b)")
+        parser.error("4B supports 2/4/8 devices and ar/frozen/online")
+    full4b = args.profile == "full4b"
+    paths = inputs(paper, full4b=full4b)
+    if full4b:
+        maximum = epoch_steps(paths["TRAIN_FILE"])
+        if args.steps is None:
+            args.steps = maximum
+    else:
+        maximum = 200 if paper else 48
+        if args.steps is None:
+            args.steps = 200 if paper else 24
+    if not 1 <= args.steps <= maximum:
+        parser.error(f"Supported step range for {args.profile} is 1-{maximum}")
     if args.mode not in ("ar", "frozen") and args.steps < (6 if paper else 3):
         parser.error("Allow at least one draft publication and the following rollout")
     modes = (["ar", "frozen", "online"] + (["adaptive"] if paper else [])) if args.mode == "all" else [args.mode]
-    root = (args.out or ROOT / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
-    paths = inputs(paper)
+    if args.out is None:
+        args.out = ROOT / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S") if paper else Path("runs/compare_4b")
+    root = args.out.resolve()
+    if args.action == "train":
+        for mode in modes:
+            if (root / mode).exists():
+                raise SystemExit(f"Refusing to overwrite {root / mode}. Choose another --out.")
     if args.model_path:
         paths["MODEL_PATH"] = args.model_path.expanduser().resolve()
     if args.drafter_path:
@@ -248,8 +287,6 @@ def main():
         overrides = recipe(args, mode, mode_paths, folder, draft)
         cfg = compose(overrides, mode)
         plans[mode] = (overrides, cfg)
-        if args.action == "train" and folder.exists():
-            raise SystemExit(f"Refusing to overwrite {folder}. Choose another --out.")
     from omegaconf import OmegaConf
     if args.action != "train":
         if args.action == "check" and draft:

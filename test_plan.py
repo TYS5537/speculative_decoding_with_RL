@@ -13,8 +13,9 @@ from unittest.mock import patch
 import pyarrow.parquet as pq
 import yaml
 
+import run
 from dspark_checkpoint import check_draft_shapes, resolve_draft, write_runtime_view
-from prepare import ASSETS, DATA, ROOT, sha256
+from prepare import ASSETS, DATA, EPOCH_FILE, ROOT, TRAIN_BATCH_4B, sha256
 from run import SPECO, VERL, check_inputs, compose, inputs, recipe
 
 
@@ -91,13 +92,69 @@ class DraftTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
+    def test_default_training_comparison(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(temp.name)
+        output = Path.cwd() / "runs/compare_4b"
+        draft = SimpleNamespace(block_size=7, verify_tokens=7, from_speculators=False)
+        with (
+            patch.object(sys, "argv", ["run.py"]), patch.dict(os.environ),
+            patch.object(run, "ROOT", Path.cwd()), patch.object(run, "runtime", return_value={}),
+            patch.object(run, "check_inputs", return_value=draft),
+            patch.object(run, "summarize", return_value=""), patch.object(run, "subprocess") as process,
+        ):
+            os.environ.pop("TRAIN_FILE", None)
+            run.main()
+            self.assertEqual(process.run.call_count, 3)
+            for mode, call in zip(("ar", "frozen", "online"), process.run.call_args_list):
+                folder = output / mode
+                self.assertEqual(Path(call.kwargs["env"]["VERL_FILE_LOGGER_PATH"]), folder / "metrics.jsonl")
+                meta = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+                self.assertEqual((meta["profile"], meta["backend"], meta["devices"], meta["steps"]),
+                                 ("full4b", "npu", 8, 2175))
+                self.assertIn("trainer.total_training_steps=2175", call.args[0])
+                self.assertIn("trainer.total_epochs=1", call.args[0])
+                self.assertIn("data.filter_overlong_prompts=False", call.args[0])
+                self.assertIn("data.max_prompt_length=2048", call.args[0])
+                self.assertIn("actor_rollout_ref.rollout.max_model_len=3072", call.args[0])
+                self.assertEqual(Path(meta["paths"]["TRAIN_FILE"]), EPOCH_FILE)
+            with self.assertRaisesRegex(SystemExit, "Refusing to overwrite"):
+                run.main()
+            self.assertEqual(process.run.call_count, 3)
+
+    def test_full_epoch(self):
+        table = pq.read_table(EPOCH_FILE)
+        info = json.loads(table.schema.metadata[b"dapo_epoch"])
+        prompts = [row[0]["content"] for row in table["prompt"].to_pylist()]
+        self.assertEqual(info["source_rows"], 1791700)
+        self.assertEqual(info["conflicting_answers"], 7)
+        self.assertEqual(len(set(prompts)), 17398)
+        self.assertEqual(len(prompts), run.epoch_steps(EPOCH_FILE) * TRAIN_BATCH_4B)
+        self.assertEqual(prompts[17398:], prompts[:2])
+
+    def test_shortened_comparison_preview(self):
+        with (
+            patch.object(sys, "argv", ["run.py", "--action", "plan", "--steps", "24"]),
+            patch.dict(os.environ, TRAIN_FILE=str(EPOCH_FILE)), patch.object(run, "runtime") as runtime,
+            patch.object(run, "compose", wraps=compose) as planning, patch.object(run, "subprocess") as process,
+        ):
+            run.main()
+            self.assertEqual(planning.call_count, 3)
+            for call in planning.call_args_list:
+                self.assertIn("trainer.total_training_steps=24", call.args[0])
+            runtime.assert_not_called()
+            process.run.assert_not_called()
+
     def test_official_hydra_entrypoint(self):
         for profile, backend, devices, steps in [
-            ("smoke", "cuda", 2, 3), ("smoke", "npu", 8, 3), ("paper8b", "npu", 16, 200)
+            ("smoke", "cuda", 2, 3), ("smoke", "npu", 8, 3), ("full4b", "npu", 8, 2175),
+            ("paper8b", "npu", 16, 200)
         ]:
             paper = profile == "paper8b"
             args = SimpleNamespace(profile=profile, backend=backend, devices=devices, steps=steps, save_freq=-1)
-            paths = inputs(paper)
+            paths = inputs(paper, full4b=profile == "full4b")
             if not paper or paths["TRAIN_FILE"].is_file():
                 check_inputs(paths, paper, True, False)
             for mode in ["ar", "frozen", "online"] + (["adaptive"] if paper else []):

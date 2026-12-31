@@ -15,6 +15,7 @@ data/*
 !data/dapo-math-17k.parquet
 !data/aime-2024.parquet
 !data/dapo-math-17k.smoke.parquet
+!data/dapo-math-17k.epoch.parquet
 !data/aime-2024.smoke.parquet
 !data/smoke.json
 runs/

@@ -1,17 +1,19 @@
 # verl-SpeCo 同步 GRPO 复现
 
-先跑 **Qwen3-4B + DSpark block7 的 3 步联调**，确认生成、采集、训练、发布都发生了。要对照 [SpeCo 表 1](https://arxiv.org/html/2612.23918v1#S5)，再跑 **Qwen3-8B 的 16 卡 NPU 实验**。两者的模型、批量和回答长度不同，不能拿 4B 短流程验证 8B 的 1.38×。
+**直接执行 `python run.py` 会启动训练。** 默认使用 Qwen3-4B、单机 8 张昇腾 NPU，依次运行 `ar`、`frozen`、`online` 三组，每组跑完一轮去重后的 DAPO，结果写入 `runs/compare_4b`。只看配置请执行 `python run.py --action plan`。
+
+每轮覆盖 17,398 道不同题目。为补齐最后一批，重复使用其中 2 道题。每步取 8 题，每题生成 2 条回答，每组共 2,175 个 RL 训练步。用 `python run.py --steps 24` 可限制每组只跑 24 步。要对照 [SpeCo 表 1](https://arxiv.org/html/2612.23918v1#S5)，请使用下文的 8B 实验配置。
 
 ## 从 GitHub 获取代码和两份完整数据
 
-在已安装 Git LFS 的训练机上执行以下命令。
+默认 4B 训练使用普通 Git 管理的去重文件，已经克隆仓库的用户无需另行下载大文件。以下命令适用于装有 Git LFS 并需要下载和校验两份原始文件的训练机。
 
 ```bash
 git clone --recurse-submodules https://github.com/TYS5537/speculative_decoding_with_RL.git
 cd speculative_decoding_with_RL
 git lfs pull
 python prepare.py verify
-python run.py --mode all
+python run.py --action plan
 ```
 
 已克隆但未拉取子模块时，运行 `git submodule update --init --recursive`。两份[完整数据](data/README.md)随仓库提供，无需再执行 `python prepare.py data`。模型权重需单独准备。下文的 ZIP 操作只适用于本地压缩包。
@@ -22,19 +24,19 @@ python run.py --mode all
 
 | 压缩包 | 内容 | 用法 |
 |---|---|---|
-| `speco-repro-with-data.zip` | 代码、小样本和两份完整数据 | 解压一次即可，跳过 `python prepare.py data` |
-| `speco-repro.zip` | 代码和小样本 | 适合只跑短流程 |
+| `speco-repro-with-data.zip` | 代码、去重训练集、小样本和两份原始数据 | 解压一次即可，跳过 `python prepare.py data` |
+| `speco-repro.zip` | 代码、去重训练集和小样本 | 可运行默认 4B 对照和短流程 |
 | `speco-datasets.zip` | 两份完整数据 | 已有小包时，在 `speco-repro` 的上级目录解压补充包 |
 
-完整训练集位于 `data/dapo-math-17k.parquet`，完整验证集位于 `data/aime-2024.parquet`。两份文件分别由训练器的 `train_files` 和 `val_files` 读取，`paper8b` 自动使用它们。默认短流程只读取 `*.smoke.parquet`。
+默认 `full4b` 使用 `data/dapo-math-17k.epoch.parquet` 和 30 题的 AIME 验证集，默认关闭定期验证。`--profile smoke` 使用 64 题的训练小样本，默认 24 步。`--profile paper8b` 使用原始训练集 `data/dapo-math-17k.parquet` 和验证集 `data/aime-2024.parquet`。若设置了 `TRAIN_FILE` 或 `TEST_FILE`，会优先使用指定文件。
 
 ```bash
 unzip speco-repro-with-data.zip
 cd speco-repro
-python run.py --mode all
+python run.py --action plan
 ```
 
-默认只解析配置。解析需要 Python 3.10+、Hydra 1.3 和 PyArrow。如果没有权重，执行 `python prepare.py weights` 下载约 8.3 GB 的 [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) 和 [DSpark](https://huggingface.co/deepseek-ai/dspark_qwen3_4b_block7)。下载需安装 huggingface_hub。服务器已有权重时，跳过下载，设置以下两个目录。
+`--action plan` 只解析配置，需要 Python 3.10+、Hydra 1.3 和 PyArrow。省略 `--action` 会启动训练。如果没有权重，执行 `python prepare.py weights` 下载约 8.3 GB 的 [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) 和 [DSpark](https://huggingface.co/deepseek-ai/dspark_qwen3_4b_block7)。下载需安装 huggingface_hub。服务器已有权重时，跳过下载，设置以下两个目录。
 
 ```bash
 export MODEL_PATH=/models/Qwen3-4B
@@ -61,24 +63,26 @@ python run.py --backend npu --devices 8 --mode all --action check \
 **昇腾 8 卡**。先跑在线组，确认日志后再做对照。以下命令不会改写设备可见性，请在调度器分配的单机环境使用。
 
 ```bash
-python run.py --backend npu --devices 8 --mode online --action check
-python run.py --backend npu --devices 8 --mode online --action train --out runs/first
+python run.py --backend npu --devices 8 --profile smoke --mode online --steps 3 --action check
+python run.py --backend npu --devices 8 --profile smoke --mode online --steps 3 --action train --out runs/first
 python report.py runs/first
 ```
 
 **NVIDIA 双卡**。官方 4B 示例使用这条路线。
 
 ```bash
-python run.py --backend cuda --devices 2 --mode online --action check
-python run.py --backend cuda --devices 2 --mode online --action train --out runs/first-cuda
+python run.py --backend cuda --devices 2 --profile smoke --mode online --steps 3 --action check
+python run.py --backend cuda --devices 2 --profile smoke --mode online --steps 3 --action train --out runs/first-cuda
 ```
 
-**三组顺序对照**。昇腾示例如下。CUDA 请换成 `--backend cuda --devices 2`。每组从同一初始权重重新启动，已存在的同名实验目录不会被覆盖。
+**三组顺序对照**。昇腾示例如下。CUDA 请加 `--backend cuda --devices 2`。每组从同一初始权重重新启动。重复运行可加 `--out runs/compare_4b_2` 指定新目录，已有结果不会被覆盖。
 
 ```bash
-python run.py --backend npu --devices 8 --mode all --action train --out runs/compare
-python report.py runs/compare
+python run.py
+python report.py runs/compare_4b --warmup 4
 ```
+
+默认 4B 训练每题最多使用 2,048 个提示 token 和 1,024 个回答 token。完整一轮的步数从训练文件行数和批量大小计算。自定义训练文件必须满足每批 8 题且行数整除 8，超长题会报错。数据处理详见[数据说明](data/README.md)。
 
 | 模式 | 生成 | Draft 更新 | 应看到的证据 |
 |---|---|---|---|
@@ -132,7 +136,7 @@ python report.py runs/paper8b
 ```powershell
 .\.venv\Scripts\python.exe cpu_smoke.py
 .\.venv\Scripts\python.exe -m unittest -v test_plan test_report
-.\.venv\Scripts\python.exe run.py --mode all
+.\.venv\Scripts\python.exe run.py --action plan
 ```
 
 CPU 测试用小型随机 DSpark 和合成特征做一次真实反向传播，未加载 4B 权重。配置测试通过官方入口的 `--cfg job` 读取 YAML，使用文件搜索路径，避免在 Windows 上导入 Ray。报告测试用模拟日志检查缺步、重复、无效计时和发布失败。当前电脑只有 Intel 核显，应用控制策略阻止 Ray 加载。请勿将 Windows 的 .venv 复制到训练机。

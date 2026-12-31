@@ -26,7 +26,8 @@ def main():
         for f in ["README.md", "prepare.py", "run.py", "dspark_checkpoint.py", "report.py", "cpu_smoke.py",
                   "test_report.py", "test_plan.py"]:
             add(ROOT / f)
-        for f in ["README.md", "LICENSE", "smoke.json", "aime-2024.smoke.parquet", "dapo-math-17k.smoke.parquet"]:
+        for f in ["README.md", "LICENSE", "smoke.json", "aime-2024.smoke.parquet",
+                  "dapo-math-17k.smoke.parquet", "dapo-math-17k.epoch.parquet"]:
             add(DATA / f)
         for path in complete:
             add(path)

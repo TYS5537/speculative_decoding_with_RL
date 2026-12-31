@@ -10,6 +10,8 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 ASSETS = ROOT / "assets"
+EPOCH_FILE = DATA / "dapo-math-17k.epoch.parquet"
+TRAIN_BATCH_4B = 8
 REPOS = {
     "verl": "91c297dc8d9991b79c90cad5b50683a5d6d8c02b",
     "verl-SpeCo": "bec84a55550b9842cd588bdce54104e7694a4c4b",
@@ -102,6 +104,46 @@ def models(weights, repos=MODELS):
         print(repo, rev, "weights" if weights else "metadata")
 
 
+def prepare_epoch():
+    """Keep each DAPO prompt once, then align the size to verl's drop_last loader."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    source = DATA / "dapo-math-17k.parquet"
+    if not source.is_file() or sha256(source) != DATASETS["DAPO-Math-17k"][1]:
+        raise SystemExit(f"Missing or incomplete {source}. Restore the original DAPO file first.")
+    parquet = pq.ParquetFile(source)
+    rows, answers, conflicts = [], {}, set()
+    for batch in parquet.iter_batches(16384):
+        # The pinned source contains exactly one user message per prompt.
+        prompts = batch.column("prompt")
+        messages = pc.list_flatten(prompts)
+        if (not pc.all(pc.equal(pc.list_value_length(prompts), 1)).as_py()
+                or not pc.all(pc.equal(messages.field("role"), "user")).as_py()):
+            raise ValueError("Expected single-turn DAPO prompts")
+        labels = batch.column("reward_model").field("ground_truth").to_pylist()
+        keep = []
+        for i, prompt in enumerate(messages.field("content").to_pylist()):
+            if prompt not in answers:
+                answers[prompt] = labels[i]
+                keep.append(i)
+            elif answers[prompt] != labels[i]:
+                conflicts.add(prompt)
+        if keep:
+            rows.append(batch.take(pa.array(keep)))
+    unique = pa.Table.from_batches(rows).replace_schema_metadata(None)
+    padding = -len(unique) % TRAIN_BATCH_4B
+    epoch = pa.concat_tables([unique, unique.slice(0, padding)])
+    stats = dict(source_rows=parquet.metadata.num_rows, distinct_prompts=len(unique),
+                 conflicting_answers=len(conflicts), padding=padding, batch_size=TRAIN_BATCH_4B)
+    epoch = epoch.replace_schema_metadata({"dapo_epoch": json.dumps(stats)})
+    tmp = EPOCH_FILE.with_suffix(".parquet.part")
+    pq.write_table(epoch, tmp, compression="zstd")
+    tmp.replace(EPOCH_FILE)
+    print(EPOCH_FILE.name, stats, "steps", len(epoch) // TRAIN_BATCH_4B)
+
+
 def datasets():
     for name, (rev, checksum) in DATASETS.items():
         file = name.lower() + ".parquet"
@@ -148,7 +190,7 @@ def datasets():
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["sources", "verify", "data", "weights", "weights8b", "all"])
+    p.add_argument("action", choices=["sources", "verify", "data", "epoch", "weights", "weights8b", "all"])
     action = p.parse_args().action
     if action == "verify":
         verify()
@@ -161,3 +203,5 @@ if __name__ == "__main__":
     if action in ("data", "all"):
         models(False)
         datasets()
+    if action in ("epoch", "data", "all"):
+        prepare_epoch()
