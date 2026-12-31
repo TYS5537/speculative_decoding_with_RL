@@ -1,0 +1,14 @@
+{
+  "dapo-math-17k": {
+    "source_rows": 1791700,
+    "selected": 64,
+    "max_prompt_tokens": 213,
+    "sha256": "67f2a3ece32d86ba45ea83fc2ec67152335a5497026b15270f8683afb629b7b1"
+  },
+  "aime-2024": {
+    "source_rows": 960,
+    "selected": 30,
+    "max_prompt_tokens": 257,
+    "sha256": "c425061be5755f250181ef5484903ffdeff8d798c2723e45b15e9dcce8b83949"
+  }
+}

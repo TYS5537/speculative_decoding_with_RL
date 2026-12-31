@@ -1,0 +1,121 @@
+# verl-SpeCo 同步 GRPO 复现
+
+先跑 **Qwen3-4B + DSpark block7 的 3 步联调**，确认生成、采集、训练、发布都发生了。要对照 [SpeCo 表 1](https://arxiv.org/html/2612.23918v1#S5)，再跑 **Qwen3-8B 的 16 卡 NPU 实验**。两者的模型、批量和回答长度不同，不能拿 4B 短流程验证 8B 的 1.38×。
+
+## 从 GitHub 获取代码和两份完整数据
+
+在已安装 Git LFS 且能读取此私有仓库的训练机上执行以下命令。
+
+```bash
+git clone --recurse-submodules https://github.com/TYS5537/speculative_decoding_with_RL.git
+cd speculative_decoding_with_RL
+git lfs pull
+python prepare.py verify
+python run.py --mode all
+```
+
+已克隆但未拉取子模块时，运行 `git submodule update --init --recursive`。两份[完整数据](data/README.md)随仓库提供，无需再执行 `python prepare.py data`。模型权重需单独准备。下文的 ZIP 操作只适用于本地压缩包。
+
+## 1. 在 Linux 训练机上启动
+
+使用已配置驱动、PyTorch、Ray、verl 0.9 依赖和原生 DSpark MRV2 的环境。昇腾还需要匹配的 CANN、torch_npu 和 vLLM-Ascend。复现包包含两个项目的 Python 源码、官方示例、许可证、模型配置和小样本。加速器运行时和模型权重需要单独准备。启动器按本地源码设置 Python 搜索路径，两个项目无需重复安装。压缩包里的源码仅供运行，开发请用完整仓库。
+
+| 压缩包 | 内容 | 用法 |
+|---|---|---|
+| `speco-repro-with-data.zip` | 代码、小样本和两份完整数据 | 解压一次即可，跳过 `python prepare.py data` |
+| `speco-repro.zip` | 代码和小样本 | 适合只跑短流程 |
+| `speco-datasets.zip` | 两份完整数据 | 已有小包时，在 `speco-repro` 的上级目录解压补充包 |
+
+完整训练集位于 `data/dapo-math-17k.parquet`，完整验证集位于 `data/aime-2024.parquet`。两份文件分别由训练器的 `train_files` 和 `val_files` 读取，`paper8b` 自动使用它们。默认短流程只读取 `*.smoke.parquet`。
+
+```bash
+unzip speco-repro-with-data.zip
+cd speco-repro
+python run.py --mode all
+```
+
+默认只解析配置。解析需要 Python 3.10+、Hydra 1.3 和 PyArrow。如果没有权重，执行 `python prepare.py weights` 下载约 8.3 GB 的 [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) 和 [DSpark](https://huggingface.co/deepseek-ai/dspark_qwen3_4b_block7)。下载需安装 huggingface_hub。服务器已有权重时，跳过下载，设置以下两个目录。
+
+```bash
+export MODEL_PATH=/models/Qwen3-4B
+export DRAFTER_PATH=/models/dspark_qwen3_4b_block7
+```
+
+**昇腾 8 卡**。先跑在线组，确认日志后再做对照。以下命令不会改写设备可见性，请在调度器分配的单机环境使用。
+
+```bash
+python run.py --backend npu --devices 8 --mode online --action check
+python run.py --backend npu --devices 8 --mode online --action train --out runs/first
+python report.py runs/first
+```
+
+**NVIDIA 双卡**。官方 4B 示例使用这条路线。
+
+```bash
+python run.py --backend cuda --devices 2 --mode online --action check
+python run.py --backend cuda --devices 2 --mode online --action train --out runs/first-cuda
+```
+
+**三组顺序对照**。昇腾示例如下。CUDA 请换成 `--backend cuda --devices 2`。每组从同一初始权重重新启动，已存在的同名实验目录不会被覆盖。
+
+```bash
+python run.py --backend npu --devices 8 --mode all --action train --out runs/compare
+python report.py runs/compare
+```
+
+| 模式 | 生成 | Draft 更新 | 应看到的证据 |
+|---|---|---|---|
+| ar | 原生自回归 | 关闭 | 原生 verl 生成和整步耗时 |
+| frozen | 固定 DSpark | 关闭 | 生成步数、投机统计 |
+| online | DSpark | 每 2 步触发一次，每次优化 2 步 | 至少一次真实优化和一次权重发布 |
+
+短流程每步 8 题，每题采样 2 条，回答上限 1,024，温度 1，TP=2，Target 使用 GRPO 与 KL 损失。第 2 步计划训练并发布 Draft，第 3 步可供更新后生成。使用旧策略概率前向采集特征，最低采集行数下调到 32，避免短回答导致收集不到样本。3 步只验证流程，尤其不能用它估计长期策略漂移或任务准确率。
+
+## 2. 如何看结果
+
+`--action plan` 只读数据、模型配置和 Hydra 配置。`--action check` 还检查 Linux、可用设备数、运行时导入、verl API 及 safetensors 分片头。它不会初始化训练集群或验证显存够用。只有 `--action train` 执行官方训练入口。默认关闭 checkpoint 写入，若需要保留权重，启动时加 `--save-freq 20` 等正数，注意额外磁盘需求和计时影响。
+
+每组在输出目录下保存 `run.json`、`config.yaml` 和 `metrics.jsonl`。投机组另有 `result.json`。报告调用 SpeCo 自带的验收函数，对在线组检查 `completed`、`errors`、`optimizer_steps`、`publications`。如果优化或发布次数为零，应先检查模型格式、样本长度及采集日志。即使通过验收，也建议检查第 3 步的接受长度和发布日志，确认引擎实际使用了更新后的模型。
+
+按相同步数比较 `timing_s/gen` 与 `timing_s/step`。整步加速比等于 AR 平均整步耗时除以该组平均整步耗时。先看 frozen 相对 ar 的基础收益，再看 online 相对 frozen 是否回本。同步记录回答长度，查看验证集准确率是否异常。缺失的接受长度显示为 `-`，需要在引擎日志里确认投机是否实际生效。
+
+## 3. 对照论文的 8B 实验
+
+此配置面向单机 16 张昇腾 NPU。它会顺序提交四组各 200 步训练，先用 `plan`、`check` 检查。若此前设置了 4B 权重路径，切换到 8B 前取消这些变量。已有 8B 权重和两份完整 Parquet 时，可以直接指定 `MODEL_PATH`、`DRAFTER_PATH`、`TRAIN_FILE`、`TEST_FILE`，跳过下载。
+
+```bash
+unset MODEL_PATH DRAFTER_PATH TRAIN_FILE TEST_FILE
+# 仅在缺少完整数据时运行 python prepare.py data
+python prepare.py weights8b
+python run.py --profile paper8b --mode all --action check
+python run.py --profile paper8b --mode all --action train --out runs/paper8b
+python report.py runs/paper8b
+```
+
+每步 64 题、每题 5 条，回答上限 8,192，每 5 步验证一次。在线组每 5 步安排 20 次 Draft 优化。第四组 `adaptive` 开启冻结与恢复，并在预算 80 条内优先从接受长度最低的 10% 请求中抽取 40% 的训练样本。实际是否触发冻结，要查日志。复现实验使用当前仓库的冻结判据和固定 7 token 验证，未重建论文发表时的全部运行时与硬件条件。
+
+| 论文同步 NPU 对照值 | 生成秒/步 | 整步秒/步 | 整步加速 |
+|---|---:|---:|---:|
+| ar | 189.6 | 294.0 | 1.00× |
+| frozen | 116.1 | 220.8 | 1.33× |
+| online | 109.7 | 222.1 | 1.32× |
+| adaptive | 106.4 | 213.8 | 1.38× |
+
+以上均为[论文结果](https://arxiv.org/html/2612.23918v1#S5)，本项目尚未获得设备实测值。
+
+## 4. 复现依据与环境
+
+- 固定 [verl 0.9.0](https://github.com/verl-project/verl/tree/91c297dc8d9991b79c90cad5b50683a5d6d8c02b) 与 [verl-SpeCo](https://github.com/verl-project/verl-SpeCo/tree/bec84a55550b9842cd588bdce54104e7694a4c4b)。未改上游源文件。若从脚本重新建目录，运行 `python prepare.py sources`，再运行 `python prepare.py data`。已有完整工作区或解压包可跳过。
+- [官方 4B 双卡脚本](https://github.com/verl-project/verl-SpeCo/blob/bec84a55550b9842cd588bdce54104e7694a4c4b/examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_vllm.sh) 配合 [8B 昇腾脚本](https://github.com/verl-project/verl-SpeCo/blob/bec84a55550b9842cd588bdce54104e7694a4c4b/examples/dspark_mrv2/run_qwen3-8b_drafter_dspark_vllm_npu.sh) 整理。4B 昇腾为适配配置，卡数是起点，未验证最低显存需求。
+- [官方兼容说明](https://github.com/verl-project/verl-SpeCo/blob/bec84a55550b9842cd588bdce54104e7694a4c4b/docs/usage.md#runtime-compatibility) 给出固定验证的昇腾组合 [vLLM 58d3918](https://github.com/vllm-project/vllm/tree/58d3918e3ea0a544ffedadad2ba84559e9c51d8f) 与 [vLLM-Ascend 27a9476](https://github.com/vllm-project/vllm-ascend/tree/27a94764b5ead50ed3e42ab52a257c2173032750)。GPU 也需要原生支持 DSpark 的 vLLM。适配器设置 V1 引擎和 MRV2，使用同步旧版训练器，关闭自适应验证。无需另装 speculators。
+- 训练数据来自 [DAPO-Math-17k](https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k)，验证数据来自 [AIME-2024](https://huggingface.co/datasets/BytedTsinghua-SIA/AIME-2024)。两份原始文件均含重复行。短流程按源文件顺序去重，用 4B 分词器筛选 64/30 道题，保留原始提示与奖励字段。完整文件的版本和 SHA-256 在 `prepare.py` 中。
+
+## 5. 本机验证
+
+```powershell
+.\.venv\Scripts\python.exe cpu_smoke.py
+.\.venv\Scripts\python.exe -m unittest -v test_plan test_report
+.\.venv\Scripts\python.exe run.py --mode all
+```
+
+CPU 测试用小型随机 DSpark 和合成特征做一次真实反向传播，未加载 4B 权重。配置测试通过官方入口的 `--cfg job` 读取 YAML，使用文件搜索路径，避免在 Windows 上导入 Ray。报告测试用模拟日志检查缺步、重复、无效计时和发布失败。当前电脑只有 Intel 核显，应用控制策略阻止 Ray 加载。请勿将 Windows 的 .venv 复制到训练机。

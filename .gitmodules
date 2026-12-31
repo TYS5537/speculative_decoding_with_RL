@@ -1,0 +1,8 @@
+[submodule "verl"]
+	path = verl
+	url = https://github.com/verl-project/verl.git
+	shallow = true
+[submodule "verl-SpeCo"]
+	path = verl-SpeCo
+	url = https://github.com/verl-project/verl-SpeCo.git
+	shallow = true
