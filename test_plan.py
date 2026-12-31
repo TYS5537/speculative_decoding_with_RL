@@ -1,4 +1,5 @@
-"""Offline validation. No Ray imports or accelerator runtime needed."""
+"""Offline validation. No Ray cluster or accelerator runtime needed."""
+from importlib import import_module
 import json
 import os
 import runpy
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow.parquet as pq
 import yaml
@@ -92,6 +93,41 @@ class DraftTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
+    def test_npu_rollout_without_legacy_fused_moe(self):
+        from verl.utils import device
+        from verl_speco.integration import verl_npu_vllm_compat as compat
+
+        # Use the real verl NPU patch and SpeCo guard with the modular vLLM
+        # exports. Stub the accelerator, unrelated LoRA imports and HTTP server.
+        moe = SimpleNamespace(FusedMoEFactory=object())
+        rotary = type("ApplyRotaryEmb", (), {})
+        replica = Mock(return_value=type("vLLMReplica", (), {}))
+        modules = {
+            "torch_npu": SimpleNamespace(),
+            "vllm.model_executor.layers.fused_moe": moe,
+            "vllm.model_executor.layers.fused_moe.layer": moe,
+            "vllm.model_executor.layers.rotary_embedding.common": SimpleNamespace(ApplyRotaryEmb=rotary),
+            "verl.utils.vllm.utils": SimpleNamespace(
+                TensorLoRARequest=None, VLLMHijack=None, is_version_ge=None, resolve_weight_name=None),
+            "verl.workers.rollout.replica": SimpleNamespace(get_rollout_replica_class=replica),
+        }
+        with (
+            patch.object(device, "is_torch_npu_available", return_value=True),
+            patch.object(compat, "_IMPORT_COMPAT_APPLIED", False),
+            patch.dict(sys.modules, modules),
+        ):
+            sys.modules.pop("verl.utils.vllm", None)
+            sys.modules.pop("verl.utils.vllm.npu_vllm_patch", None)
+            # A failed package import can leave the child module cached. Start
+            # the guarded check in the same clean state as a new Ray worker.
+            with patch.dict(sys.modules), self.assertRaisesRegex(ImportError, "FusedMoE"):
+                import_module("verl.utils.vllm")
+            run.check_npu_rollout_import()
+            replica.assert_called_once_with("vllm")
+            self.assertIn("verl.utils.vllm", sys.modules)
+            self.assertFalse(hasattr(moe, "FusedMoE"))
+            self.assertIsNone(rotary().apply_rotary_emb_flash_attn)
+
     def test_default_training_comparison(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -172,6 +208,9 @@ class PlanTest(unittest.TestCase):
                     self.assertEqual(cfg["trainer"]["total_training_steps"], steps)
                     self.assertEqual(cfg["trainer"]["n_gpus_per_node"], devices)
                     self.assertEqual(cfg["trainer"]["logger"], ["console", "file"])
+                    env = cfg["ray_kwargs"]["ray_init"]["runtime_env"]
+                    expected_hook = run.NPU_VLLM_SETUP_HOOK if backend == "npu" and mode == "ar" else None
+                    self.assertEqual(env.get("worker_process_setup_hook"), expected_hook)
                     self.assertEqual(rollout["n"], 5 if paper else 2)
                     self.assertEqual(draft["enable"], mode != "ar")
                     self.assertEqual(draft["enable_drafter_training"], mode in ("online", "adaptive"))

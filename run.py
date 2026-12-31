@@ -6,6 +6,7 @@ import importlib.metadata as metadata
 import json
 import os
 from pathlib import Path
+from pkgutil import resolve_name
 import shlex
 from string import Template
 import subprocess
@@ -21,6 +22,9 @@ VERL = ROOT / "verl"
 EXAMPLES = SPECO / "examples/dspark_mrv2"
 DRAFT = "actor_rollout_ref.rollout.drafter."
 TRAIN = DRAFT + "training."
+NPU_VLLM_SETUP_HOOK = (
+    "verl_speco.integration.verl_npu_vllm_compat.install_verl_npu_vllm_worker_process_compat"
+)
 sys.path[:0] = [str(SPECO), str(VERL)]
 
 
@@ -142,6 +146,10 @@ def recipe(args, mode, paths, folder, draft=None):
     })
     # The documented Ascend MRV2 runtime supports fixed verification.
     cfg.pop("+" + DRAFT + "vllm.speculative_config_overrides.enable_adaptive_verification", None)
+    if args.backend == "npu" and mode == "ar":
+        # Native AR bypasses SpecoTaskRunner. Install its import guard in each
+        # Ray worker before verl's NPU patch imports the removed FusedMoE symbol.
+        cfg["++ray_kwargs.ray_init.runtime_env.worker_process_setup_hook"] = NPU_VLLM_SETUP_HOOK
     if not paper:
         cfg[TRAIN + "hidden_state_window_min_rows"] = 32
         cfg["data.filter_overlong_prompts"] = args.profile != "full4b"
@@ -194,6 +202,14 @@ def compose(overrides, mode):
     return cfg
 
 
+def check_npu_rollout_import():
+    """Exercise the same guard and replica lookup as the NPU Ray workers."""
+    resolve_name(NPU_VLLM_SETUP_HOOK)()
+    from verl.workers.rollout.replica import get_rollout_replica_class
+    replica = get_rollout_replica_class("vllm")
+    print(f"NPU rollout import OK: {replica.__module__}.{replica.__name__}")
+
+
 def runtime(args):
     if not sys.platform.startswith("linux"):
         raise SystemExit("Training requires a Linux CUDA or Ascend host. Use --action plan on this machine.")
@@ -215,6 +231,8 @@ def runtime(args):
     if args.backend == "npu":
         versions.update(torch_npu=torch_npu.__version__, vllm_ascend=metadata.version("vllm-ascend"))
     print(versions)
+    if args.backend == "npu" and args.action == "check":
+        check_npu_rollout_import()
     return versions
 
 

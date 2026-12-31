@@ -94,7 +94,21 @@ python report.py runs/compare_4b --warmup 4
 
 ## 2. 如何看结果
 
-`--action plan` 只读数据、模型配置和 Hydra 配置。`--action check` 还检查 Linux、可用设备数、运行时导入、verl API 及 safetensors 分片头。它不会初始化训练集群或验证显存够用。只有 `--action train` 执行官方训练入口。默认关闭 checkpoint 写入，若需要保留权重，启动时加 `--save-freq 20` 等正数，注意额外磁盘需求和计时影响。
+`--action plan` 只读数据、模型配置和 Hydra 配置。`--action check` 还检查 Linux、可用设备数、运行时导入、verl API 及 safetensors 分片头。NPU 环境下还会在当前进程导入 vLLM rollout 副本类。它不会初始化训练集群或验证显存够用。只有 `--action train` 执行官方训练入口。默认关闭 checkpoint 写入，若需要保留权重，启动时加 `--save-freq 20` 等正数，注意额外磁盘需求和计时影响。
+
+### 昇腾 AR 启动时提示 cannot import name 'FusedMoE'
+
+固定版 verl 0.9.0 的 NPU 补丁会导入旧版 `FusedMoE`，vLLM 0.30.0 已移除该符号。AR 组使用原生 verl 训练器，启动器通过 Ray 的 `worker_process_setup_hook` 复用 SpeCo 的导入兼容处理，保持投机解码关闭。`frozen` 和 `online` 沿用 SpeCo 自带的处理。
+
+更新代码后，先检查导入。看到 `NPU rollout import OK` 且检查通过后，再用新目录重试，以保留上次失败的日志。
+
+```bash
+python run.py --mode ar --action check
+python run.py --out runs/compare_4b_retry
+python report.py runs/compare_4b_retry --warmup 4
+```
+
+### 对照报告
 
 每组在输出目录下保存 `run.json`、`config.yaml` 和 `metrics.jsonl`。投机组另有 `result.json`。报告调用 SpeCo 自带的验收函数，对在线组检查 `completed`、`errors`、`optimizer_steps`、`publications`。如果优化或发布次数为零，应先检查模型格式、样本长度及采集日志。即使通过验收，也建议检查第 3 步的接受长度和发布日志，确认引擎实际使用了更新后的模型。
 
